@@ -53,13 +53,15 @@ func NewPubSub(project, topic string) (*Message, error) {
 func NewPubSubWithOpts(project, topic string, opts *Opts) (*Message, error) {
 	var m = &Message{Project: project, TopicName: topic}
 	var ctx = context.Background()
-	var pubSubOpts option.ClientOption
+	// With no credentials given, the client uses Application Default Credentials
+	// (on GCE: the VM's own service account), so no key file is needed.
+	var pubSubOpts []option.ClientOption
 	if len(opts.CredentialsFile) > 0 {
-		pubSubOpts = option.WithCredentialsFile(opts.CredentialsFile)
-	} else {
-		pubSubOpts = option.WithCredentialsJSON(opts.CredentialsJson)
+		pubSubOpts = append(pubSubOpts, option.WithCredentialsFile(opts.CredentialsFile))
+	} else if len(opts.CredentialsJson) > 0 {
+		pubSubOpts = append(pubSubOpts, option.WithCredentialsJSON(opts.CredentialsJson))
 	}
-	var client, err = pubsub.NewClient(ctx, m.Project, pubSubOpts)
+	var client, err = pubsub.NewClient(ctx, m.Project, pubSubOpts...)
 	if err != nil {
 		return nil, err
 	}
