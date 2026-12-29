@@ -3,11 +3,14 @@ package cache
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/bradfitz/gomemcache/memcache"
 	"github.com/patrickmn/go-cache"
+	"github.com/redis/go-redis/v9"
 )
 
 var mu sync.Mutex
@@ -23,6 +26,14 @@ type Config struct {
 	CacheTime int
 	MaxConns  int
 	Timeout   time.Duration
+
+	// Backend mode: memcache (default) | dual | redis-read | redis. Empty = env CACHE_BACKEND.
+	Mode string
+	// Redis target (used when mode != memcache). Empty fields fall back to CACHE_REDIS_* env.
+	RedisURL      string // redis://:pass@host:port/db (password/DB taken from here)
+	RedisDB       *int   // overrides DB in URL/env (cl1 layout: cache-1 -> 3, memcache-2 -> 7, memcache-3 -> 9)
+	RedisPassword string
+	RedisAddr     string // host:port when no URL
 }
 
 type MultiClient struct {
@@ -30,6 +41,11 @@ type MultiClient struct {
 	expiration int32
 	client     *cache.Cache
 	mc         *memcache.Client
+	rc         *redis.Client // nil in memcache mode
+	mode       string
+	timeout    time.Duration
+	mcStats    counters
+	rStats     counters
 }
 
 func NewClient(prefix string, defCacheTime int) *Client {
@@ -68,7 +84,8 @@ func NewMultiClient(prefix, mcServer string, defCacheTime int) *MultiClient {
 	mc.Timeout = 20 * time.Millisecond
 	mc.MaxIdleConns = 1024
 
-	var cc = &MultiClient{client: c, mc: mc, prefix: prefix, expiration: int32(defCacheTime * 36)}
+	var cc = &MultiClient{client: c, mc: mc, prefix: prefix, expiration: int32(defCacheTime * 36), mode: BackendMemcache, timeout: mc.Timeout}
+	cc.initBackend(&Config{})
 	return cc
 }
 
@@ -83,8 +100,29 @@ func NewMultiClientV2(opts *Config) *MultiClient {
 		mc.Timeout = opts.Timeout
 	}
 
-	var cc = &MultiClient{client: c, mc: mc, prefix: opts.Prefix, expiration: int32(opts.CacheTime * 36)}
+	var cc = &MultiClient{client: c, mc: mc, prefix: opts.Prefix, expiration: int32(opts.CacheTime * 36), mode: BackendMemcache, timeout: mc.Timeout}
+	cc.initBackend(opts)
 	return cc
+}
+
+// initBackend picks the backend mode (Config.Mode, else env CACHE_BACKEND). Without a usable
+// Redis target it logs and falls back to memcache, so nothing changes unless explicitly configured.
+func (cc *MultiClient) initBackend(opts *Config) {
+	mode := opts.Mode
+	if mode == "" {
+		mode = os.Getenv("CACHE_BACKEND")
+	}
+	mode = normalizeMode(mode)
+	if mode == BackendMemcache {
+		return
+	}
+	cc.timeout = redisTimeout(cc.timeout)
+	rc := newRedisBackend(opts, cc.timeout)
+	if rc == nil {
+		log.Printf("cache: CACHE_BACKEND=%s but no Redis target configured, falling back to memcache", mode)
+		return
+	}
+	cc.rc, cc.mode = rc, mode
 }
 
 // GetInternalClient method will return the pointer to internal memory cache client
@@ -107,11 +145,14 @@ func (cc *MultiClient) Set(key string, val interface{}) {
 
 	result, err := json.Marshal(val)
 	if err == nil {
-		cc.mc.Set(&memcache.Item{
-			Key:        k,
-			Value:      result,
-			Expiration: cc.expiration,
-		})
+		if cc.useMC() {
+			cc.mc.Set(&memcache.Item{
+				Key:        k,
+				Value:      result,
+				Expiration: cc.expiration,
+			})
+		}
+		cc.rSet(k, result, cc.expiration)
 	}
 }
 
@@ -134,11 +175,14 @@ func (cc *MultiClient) SetWithExpire(key string, val interface{}, secs int) {
 
 	result, err := json.Marshal(val)
 	if err == nil {
-		cc.mc.Set(&memcache.Item{
-			Key:        k,
-			Value:      result,
-			Expiration: int32(secs),
-		})
+		if cc.useMC() {
+			cc.mc.Set(&memcache.Item{
+				Key:        k,
+				Value:      result,
+				Expiration: int32(secs),
+			})
+		}
+		cc.rSet(k, result, int32(secs))
 	}
 }
 
@@ -149,10 +193,10 @@ func (cc *MultiClient) Get(key string) (interface{}, bool) {
 	if found {
 		return result, found
 	}
-	item, err := cc.mc.Get(k)
-	if err == nil {
+	val, ok := cc.getRaw(k)
+	if ok {
 		var cacheObj interface{}
-		err = json.Unmarshal(item.Value, cacheObj)
+		err := json.Unmarshal(val, cacheObj)
 		if err == nil {
 			return cacheObj, true
 		}
@@ -170,10 +214,10 @@ func (cc *MultiClient) GetWithSet(key string, resultObj interface{}) (interface{
 	if found {
 		return result, found
 	}
-	item, err := cc.mc.Get(k)
-	if err == nil {
+	val, ok := cc.getRaw(k)
+	if ok {
 		mu.Lock()
-		err = json.Unmarshal(item.Value, resultObj)
+		err := json.Unmarshal(val, resultObj)
 		mu.Unlock()
 		if err == nil {
 			cc.client.Set(k, resultObj, time.Duration(cc.expiration)*time.Second)
@@ -193,9 +237,8 @@ func (cc *MultiClient) GetSliceOrBytes(key string) (interface{}, bool) {
 	if found {
 		return result, found
 	}
-	item, err := cc.mc.Get(k)
-	if err == nil {
-		return item.Value, true
+	if val, ok := cc.getRaw(k); ok {
+		return val, true
 	}
 
 	return nil, false
@@ -211,10 +254,10 @@ func (cc *MultiClient) GetIntWithSet(key string, resultObj int64) (int64, bool) 
 		r := result.(int64)
 		return r, found
 	}
-	item, err := cc.mc.Get(k)
-	if err == nil {
+	val, ok := cc.getRaw(k)
+	if ok {
 		mu.Lock()
-		err = json.Unmarshal(item.Value, &resultObj)
+		err := json.Unmarshal(val, &resultObj)
 		mu.Unlock()
 		if err == nil {
 			cc.client.Set(k, resultObj, 5*time.Minute)
@@ -229,14 +272,39 @@ func (cc *MultiClient) GetIntWithSet(key string, resultObj int64) (int64, bool) 
 func (cc *MultiClient) Delete(key string) {
 	k := cc.getKeyName(key)
 	cc.client.Delete(k)
-	cc.mc.Delete(k)
+	if cc.useMC() {
+		cc.mc.Delete(k)
+	}
+	if cc.useRedis() {
+		ctx, cancel := cc.rctx()
+		defer cancel()
+		cc.rc.Del(ctx, k)
+	}
 }
 
+// IncrementKey: existing key -> +val, missing key -> created with val (TTL = default). Returns new value (0 on error).
+// Counter source of truth: memcache/dual -> memcache (Redis mirrored in dual); redis-read/redis -> Redis
+// (redis-read also keeps memcache counter updated for rollback).
 func (cc *MultiClient) IncrementKey(key string, val uint64) uint64 {
 	if cc.mc == nil {
 		return 0
 	}
 	k := cc.getKeyName(key)
+	var rn uint64
+	if cc.useRedis() {
+		rn, _ = cc.rIncr(k, val)
+		if cc.mode == BackendRedis {
+			return rn
+		}
+	}
+	mn := cc.mcIncr(k, val)
+	if cc.mode == BackendRedisRead {
+		return rn
+	}
+	return mn
+}
+
+func (cc *MultiClient) mcIncr(k string, val uint64) uint64 {
 	_, err := cc.mc.Get(k)
 	if err == nil {
 		newValue, _ := cc.mc.Increment(k, val)
@@ -250,15 +318,25 @@ func (cc *MultiClient) IncrementKey(key string, val uint64) uint64 {
 	return val
 }
 
+// DecrementKey: missing key -> 0 (not created), never goes below 0.
 func (cc *MultiClient) DecrementKey(key string, val uint64) uint64 {
 	if cc.mc == nil {
 		return 0
 	}
 	k := cc.getKeyName(key)
-	_, err := cc.mc.Get(k)
-	if err == nil {
-		newValue, _ := cc.mc.Decrement(k, val)
-		return newValue
+	var rn uint64
+	if cc.useRedis() {
+		rn, _ = cc.rDecr(k, val)
+		if cc.mode == BackendRedis {
+			return rn
+		}
 	}
-	return 0
+	var mn uint64
+	if _, err := cc.mc.Get(k); err == nil {
+		mn, _ = cc.mc.Decrement(k, val)
+	}
+	if cc.mode == BackendRedisRead {
+		return rn
+	}
+	return mn
 }
